@@ -17,11 +17,13 @@ import kotlinx.serialization.json.longOrNull
 
 /**
  * The DSH Remote wire protocol, as measured against live hosts from 0.1.5-rc.1
- * to 0.1.7-rc.2.
+ * to 0.2.1-rc.5.
  *
  * Unary calls are plain HTTP POSTs to `/api/<namespace>/<method>` carrying
  * `{type,rpcId,method,payload:{args}}`; every stream shares one WebSocket at
  * `/api/remote.mux` and is opened with `{type:"open",streamId,endpoint,payload}`.
+ * The one exception is the file upload, which is a plain Fetch route beside them
+ * ([DshWire.UPLOAD_PATH]) taking the bytes as its body rather than JSON.
  *
  * `args` holds *named* parameters, and the names are not uniform:
  *  - `session/list`   -> `{_request:{}}`   (the parameter really is `_request`)
@@ -41,6 +43,17 @@ object DshWire {
     const val API_PREFIX = "/api"
     const val MUX_PATH = "/api/remote.mux"
     const val EVENT_STREAM_ENDPOINT = "\$events"
+
+    /**
+     * The raw-byte upload route, relative to [API_PREFIX].
+     *
+     * Outside the RPC envelope on purpose: the bytes are the body, the Session and
+     * the display name are query parameters, and the answer is a plain
+     * `{ok,value}` object rather than a `server-response`. `DshClient.uploadFile`
+     * is the only caller, and `docs/event-coverage.md` records how it was
+     * observed.
+     */
+    const val UPLOAD_PATH = "/session/uploadFileBinary"
 
     val json = Json {
         ignoreUnknownKeys = true
@@ -577,8 +590,77 @@ data class PageRequest(
     val maxMessages: Int? = null,
 )
 
+/**
+ * One part of a prompt's content.
+ *
+ * The wire form is a tagged union with three members, and this class spells all
+ * three: text (the common case), an image the Host normalizes and stores, and a
+ * file named by the receipt a preceding upload returned. A part carries only the
+ * fields its tag declares; the others stay null and the encoder drops them
+ * (`explicitNulls` is false), because the gateway checks a call's fields against
+ * the endpoint's descriptor and an undeclared one is refused outright.
+ *
+ * Measured against a 0.2.1 Host: `uploadFileBinary` answers
+ * `{receiptId, file:{attachmentId,name,bytes}}`, and a prompt citing that receipt
+ * logs `{type:"file", attachment:{…}}` on the user message. An image part is
+ * logged as `{type:"image", attachment:{…,mediaType,width,height}}` after the
+ * Host has verified and normalized the bytes.
+ */
 @Serializable
-data class PromptContent(val type: String, val text: String)
+data class PromptContent(
+    val type: String,
+    val text: String? = null,
+    /** Image only: declared raster type, checked against the decoded bytes. */
+    val mediaType: String? = null,
+    /** Image only: canonical base64 of the image bytes. */
+    val data: String? = null,
+    /** Display name; the Host sanitizes any path out of it. */
+    val name: String? = null,
+    /** File only: the authority one completed upload returned for this Session. */
+    val receiptId: String? = null,
+)
+
+/**
+ * One durable attachment a message refers to: a file stored byte for byte, or a
+ * normalized image.
+ *
+ * `user/message` carries these as content blocks of type `file` and `image`, and
+ * they are the whole record of what the reader attached -- the name they picked,
+ * how large it was and, for an image, the id `session/attachment` reads the
+ * pixels back by.
+ */
+@Serializable
+data class WireAttachment(
+    val attachmentId: String = "",
+    val name: String? = null,
+    val bytes: Long? = null,
+    /** Present on an image, and the reason it is the only kind that can be read back. */
+    val mediaType: String? = null,
+)
+
+/**
+ * The answer to one raw upload.
+ *
+ * Deliberately not [RpcResponse]: `uploadFileBinary` is a plain Fetch route
+ * rather than a Remote method, so it answers `{ok, value}` and refuses with
+ * `{ok:false, error:{code,message}}` at HTTP 200 instead of an RPC envelope.
+ */
+@Serializable
+data class UploadEnvelope(
+    val ok: Boolean = false,
+    val value: UploadValue? = null,
+    val error: UploadError? = null,
+)
+
+@Serializable
+data class UploadValue(val receiptId: String? = null)
+
+@Serializable
+data class UploadError(val code: String? = null, val message: String? = null)
+
+/** One image attachment read back: canonical base64 of the stored pixels. */
+@Serializable
+data class AttachmentValue(val data: String? = null)
 
 @Serializable
 data class PromptRequest(
@@ -791,6 +873,15 @@ data class ContentBlock(
     val text: String? = null,
     val name: String? = null,
     val arguments: String? = null,
+    /**
+     * Present on the `file` and `image` blocks a reader's own message carries.
+     *
+     * Decoded as part of the block rather than scraped from the raw JSON so a
+     * block of the wrong shape is a block with no attachment -- the bubble then
+     * draws nothing for it, which is what an attachment this build cannot name
+     * deserves -- instead of failing the whole message.
+     */
+    val attachment: WireAttachment? = null,
 )
 
 /** The `message` wrapper both the transcript and tool results use. */
@@ -837,6 +928,20 @@ object EventPayload {
             .joinToString("\n")
         return joined.ifBlank { null }
     }
+
+    /**
+     * The files and images one message carries, in prompt order.
+     *
+     * A reader's message is not only words any more: the composer hands the Host
+     * a file receipt or inline image bytes with the prompt, and the Host logs the
+     * durable reference on the same `user/message`. Without this the bubble showed
+     * an empty string -- and for a message that was *only* an attachment, nothing
+     * at all -- so the reader could not tell whether the file had gone.
+     */
+    fun attachmentsOf(event: SessionEvent): List<WireAttachment> =
+        blocksOf(event.data)
+            .filter { it.type == "file" || it.type == "image" }
+            .mapNotNull { it.attachment }
 
     /**
      * `tool/call` specifics: the tool name, its parsed arguments, and the

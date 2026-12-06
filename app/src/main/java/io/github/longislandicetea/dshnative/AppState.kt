@@ -293,7 +293,18 @@ private fun noticeLabel(plugin: String?, kind: String?): String {
 sealed interface TranscriptItem {
     val key: String
 
-    data class User(override val key: String, val text: String) : TranscriptItem
+    /**
+     * A message from the reader, with whatever files or images it carried.
+     *
+     * [attachments] is empty for ordinary prose. It is not decoration: a message
+     * whose content was only an attachment has no text at all, and before this
+     * the row was either an empty bubble or -- worse -- nothing.
+     */
+    data class User(
+        override val key: String,
+        val text: String,
+        val attachments: List<MessageAttachment> = emptyList(),
+    ) : TranscriptItem
 
     /**
      * A message this client sent that the Host has not logged yet.
@@ -334,6 +345,14 @@ sealed interface TranscriptItem {
         val note: String? = null,
         /** Set once the send is over and did not land, with the reason. */
         val failure: String? = null,
+        /**
+         * The files and images the message carries.
+         *
+         * Known here from the outbox entry, which is the only place they exist
+         * until the Host logs the message: the bubble shows what was sent, not
+         * what it can prove was sent.
+         */
+        val attachments: List<MessageAttachment> = emptyList(),
     ) : TranscriptItem {
         /** Whether there is still a chance this message reaches the agent. */
         val waiting: Boolean get() = failure == null
@@ -740,6 +759,26 @@ data class AppState(
      * itself is what survives a failed attempt and an app the system killed.
      */
     val outbox: List<OutboxEntry> = emptyList(),
+    /**
+     * Files the reader picked for the open conversation, before they are sent.
+     *
+     * Kept per Session rather than per conversation object, because an upload
+     * outlives the screen it was started from: switching sessions while a photo
+     * uploads must not paint that photo in the other session's composer, and it
+     * must not be sent there either. The composer filters by the conversation it
+     * is drawing.
+     */
+    val attachments: List<DraftAttachment> = emptyList(),
+    /**
+     * Why the last pick or send could not go through.
+     *
+     * A file that failed to upload says so on its own chip; this is for the
+     * failures that have no chip -- a picker that could not be read, a file past
+     * the size cap, a prompt with no text and no attachment. Shown under the
+     * composer and cleared by the next pick or send, so it cannot outlive the
+     * action that caused it.
+     */
+    val attachmentError: String? = null,
     /**
      * The fold's own memory for the open conversation.
      *
@@ -1651,10 +1690,141 @@ class AppStateHolder(private val scope: CoroutineScope, context: android.content
         }
     }
 
-    /** Queue a message for the next turn: what the composer does while busy. */
+    /**
+     * Queue a message for the next turn: what the composer does while busy.
+     *
+     * The blank check lives in [send], which knows that a staged file is a message
+     * even when the box is empty.
+     */
     fun enqueue(text: String) {
-        if (text.isBlank()) return
         send(text, mode = "queue")
+    }
+
+    /**
+     * Take one staged file for the open conversation: upload it, and keep its chip
+     * on screen while that happens.
+     *
+     * [file] must be a copy this app owns -- [PickedFiles.stage] is what makes one
+     * -- and ownership passes here: the draft, and the outbox entry it becomes,
+     * delete it once the Host has the bytes. The upload runs on its own coroutine
+     * so the composer stays usable, and the chip reports progress, a refusal, or
+     * the network failing without the reader having to guess which happened.
+     *
+     * A file past [Attachments.MAX_BYTES] never leaves the phone: the Host would
+     * take it (it streams to disk with no cap of its own), but a phone that
+     * silently spends a hundred megabytes of Wi-Fi on a mis-tap is not being
+     * polite.
+     */
+    fun attach(file: java.io.File, name: String?, mediaType: String?, bytes: Long = -1) {
+        val conversation = _state.value.conversation ?: run {
+            PickedFiles.drop(file.absolutePath)
+            return
+        }
+        val safe = Attachments.safeName(name)
+        val size = if (bytes >= 0) bytes else file.length()
+        // Both of these are refusals with nothing left to retry, so they are a line
+        // under the composer rather than a chip whose Retry can only fail again.
+        if (size > Attachments.MAX_BYTES) {
+            PickedFiles.drop(file.absolutePath)
+            _state.update {
+                it.copy(
+                    attachmentError = "$safe is ${Attachments.sizeText(size)} — past this app's " +
+                        "${Attachments.sizeText(Attachments.MAX_BYTES)} limit",
+                )
+            }
+            return
+        }
+        if (size <= 0) {
+            PickedFiles.drop(file.absolutePath)
+            _state.update { it.copy(attachmentError = "$safe is empty, so there is nothing to send") }
+            return
+        }
+        val draft = DraftAttachment(
+            id = UUID.randomUUID().toString(),
+            sessionId = conversation.sessionId,
+            name = safe,
+            bytes = size,
+            mediaType = mediaType,
+            path = file.absolutePath,
+        )
+        _state.update { it.copy(attachments = it.attachments + draft, attachmentError = null) }
+        upload(draft)
+    }
+
+    /** Drop one draft, and the copy it was staged from. */
+    fun removeAttachment(id: String) {
+        val draft = _state.value.attachments.firstOrNull { it.id == id }
+        if (draft != null) PickedFiles.drop(draft.path)
+        _state.update { current -> current.copy(attachments = current.attachments.filterNot { it.id == id }) }
+    }
+
+    /** Try one failed upload again; the copy is still on disk, so nothing is re-picked. */
+    fun retryAttachment(id: String) {
+        val draft = _state.value.attachments.firstOrNull { it.id == id } ?: return
+        if (draft.state != AttachmentState.Failed) return
+        val retrying = draft.copy(state = AttachmentState.Uploading, sent = 0, error = null)
+        _state.update { current ->
+            current.copy(attachments = current.attachments.map { if (it.id == id) retrying else it }, attachmentError = null)
+        }
+        upload(retrying)
+    }
+
+    /** Note something about the last pick or send that had no chip of its own. */
+    fun attachmentProblem(reason: String) {
+        _state.update { it.copy(attachmentError = reason) }
+    }
+
+    /** Clear the composer's own error line, e.g. when the reader starts typing again. */
+    fun clearAttachmentProblem() {
+        if (_state.value.attachmentError != null) _state.update { it.copy(attachmentError = null) }
+    }
+
+    private fun upload(draft: DraftAttachment) {
+        val active = client ?: run {
+            failAttachment(draft.id, "not connected")
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                active.uploadFile(draft.sessionId, draft.name, java.io.File(draft.path)) { sent ->
+                    // The client reports every 256 KiB, so this is a handful of
+                    // updates over a long upload rather than one per socket write.
+                    _state.update { current ->
+                        current.copy(attachments = current.attachments.map { if (it.id == draft.id) it.copy(sent = sent) else it })
+                    }
+                }
+            }
+            result.onSuccess { uploaded ->
+                record("upload: ${draft.name} ${Attachments.sizeText(draft.bytes)} → ${uploaded.receiptId?.take(8)}")
+                _state.update { current ->
+                    current.copy(
+                        attachments = current.attachments.map {
+                            if (it.id != draft.id) it
+                            else it.copy(state = AttachmentState.Ready, sent = it.bytes, receiptId = uploaded.receiptId)
+                        },
+                    )
+                }
+            }.onFailure { error ->
+                record("upload failed: ${draft.name}: ${error.message}")
+                failAttachment(draft.id, error.message ?: error::class.simpleName ?: "upload failed")
+            }
+        }
+    }
+
+    /**
+     * Mark one draft as failed, and say why.
+     *
+     * The staged copy is kept: the failures that reach here are the network's, and
+     * a retry then costs one tap instead of a second trip through the picker.
+     */
+    private fun failAttachment(id: String, reason: String) {
+        _state.update { current ->
+            current.copy(
+                attachments = current.attachments.map {
+                    if (it.id != id) it else it.copy(state = AttachmentState.Failed, error = reason)
+                },
+            )
+        }
     }
 
     /**
@@ -1670,18 +1840,35 @@ class AppStateHolder(private val scope: CoroutineScope, context: android.content
     fun send(text: String, mode: String = "steer") {
         val active = client ?: return
         val conversation = _state.value.conversation ?: return
-        if (text.isBlank()) return
+        val drafts = _state.value.attachments.filter { it.sessionId == conversation.sessionId }
+        if (text.isBlank() && drafts.isEmpty()) return
+        // A half-uploaded file must not become a message without it: the reader
+        // would never learn the difference from the transcript.
+        Attachments.unsendable(drafts)?.let { reason ->
+            _state.update { it.copy(attachmentError = reason) }
+            return
+        }
         val entry = OutboxEntry(
             rpcId = UUID.randomUUID().toString(),
             sessionId = conversation.sessionId,
             text = text,
             mode = mode,
+            attachments = drafts.map { it.toOutbox() },
         )
+        // By id, not by value: an upload that finished between reading the drafts
+        // and this update has already changed one of them, and a set subtraction
+        // would then leave that chip in the composer while the message it went
+        // into is already on screen.
+        val sent = drafts.map { it.id }.toSet()
         _state.update { current ->
             val live = current.conversation ?: return@update current
             current.copy(
                 conversation = live.copy(items = live.items + pendingRow(entry)),
                 outbox = current.outbox + entry,
+                // Ownership moves to the entry, which is what deletes the copies
+                // once the Host has them.
+                attachments = current.attachments.filterNot { it.id in sent },
+                attachmentError = null,
             )
         }
         saveOutbox()
@@ -1694,6 +1881,7 @@ class AppStateHolder(private val scope: CoroutineScope, context: android.content
         rpcId = entry.rpcId,
         text = entry.text,
         note = Outbox.note(entry),
+        attachments = entry.attachments.map { it.row() },
     )
 
     /**
@@ -1718,21 +1906,26 @@ class AppStateHolder(private val scope: CoroutineScope, context: android.content
                     record("slow request; streams: ${active.streamAges()}")
                     markRow(entry.rpcId, note = "network is slow — still sending…")
                 }
-                val failure = runCatching { active.prompt(entry.sessionId, entry.text, entry.mode, entry.rpcId) }
-                    .exceptionOrNull()
+                val failure = runCatching {
+                    active.promptContent(entry.sessionId, contentOf(entry), entry.mode, entry.rpcId)
+                }.exceptionOrNull()
                 slow.cancel()
                 if (failure == null) {
                     record("outbox: delivered ${entry.rpcId.take(8)}")
                     // The row stays: it is retired by the message the Host logs,
-                    // which is the only proof it was read.
+                    // which is the only proof it was read. The copies go now --
+                    // the Host has the bytes, and everything after this reads the
+                    // message back from the log.
                     _state.update { current -> current.copy(outbox = current.outbox.filterNot { it.rpcId == entry.rpcId }) }
                     saveOutbox()
+                    dropCopies(entry)
                     continue
                 }
                 if (!Outbox.worthRetrying(failure)) {
                     record("outbox: refused ${entry.rpcId.take(8)}: ${failure.message}")
                     _state.update { current -> current.copy(outbox = current.outbox.filterNot { it.rpcId == entry.rpcId }) }
                     saveOutbox()
+                    dropCopies(entry)
                     markRow(entry.rpcId, failure = "not sent: ${failure.message}")
                     continue
                 }
@@ -1747,6 +1940,41 @@ class AppStateHolder(private val scope: CoroutineScope, context: android.content
                 delay(Outbox.delayMillis(attempts))
             }
         }
+    }
+
+    /**
+     * The prompt content one outbox entry stands for.
+     *
+     * Rebuilt on every attempt from the entry alone, which is what lets a message
+     * sit in the outbox across a restart: a file is cited by the receipt its
+     * upload already returned, and an image is re-read from this app's copy and
+     * encoded again. An image whose copy has gone is sent as its receipt instead
+     * -- the file reaches the Host either way -- rather than dropped from a
+     * message the reader believes carries it.
+     */
+    private suspend fun contentOf(entry: OutboxEntry): List<PromptContent> = withContext(Dispatchers.IO) {
+        val files = entry.attachments.map { attachment ->
+            PromptFile(
+                kind = if (attachment.isImage) AttachmentKind.Image else AttachmentKind.File,
+                name = attachment.name,
+                mediaType = attachment.mediaType,
+                receiptId = attachment.receiptId,
+                data = if (attachment.isImage) base64Of(attachment.path) else null,
+            )
+        }
+        Attachments.content(entry.text, files)
+    }
+
+    /** One copy's bytes as canonical base64, or null when the copy cannot be read. */
+    private fun base64Of(path: String?): String? = runCatching {
+        val file = java.io.File(path ?: return null)
+        if (!file.isFile) return null
+        java.util.Base64.getEncoder().encodeToString(file.readBytes())
+    }.getOrNull()
+
+    /** Delete the staged copies one entry owns; the Host has them, or refused them. */
+    private fun dropCopies(entry: OutboxEntry) {
+        entry.attachments.forEach { PickedFiles.drop(it.path) }
     }
 
     /** Update one row's state, wherever it is (the open conversation, usually). */
@@ -2011,6 +2239,39 @@ class AppStateHolder(private val scope: CoroutineScope, context: android.content
      * the file address.
      */
     fun previewPath(path: String) = openPreview(FileRef(path), base = null)
+
+    /**
+     * Show one image the reader attached, in the same sheet a figure opens in.
+     *
+     * The bytes come back from `session/attachment`, which is the only read an
+     * attachment has: the Host hands back a normalized image by the id its durable
+     * block carries, and nothing else -- a file attachment is stored byte for
+     * byte but has no client-facing read, which is why a file's chip stays a chip.
+     */
+    fun previewAttachment(sessionId: String, attachment: MessageAttachment) {
+        val id = attachment.attachmentId
+        val name = attachment.name
+        val active = client
+        if (id == null || active == null) {
+            _state.update { it.copy(preview = FilePreview.Failed(name, "this attachment cannot be read back")) }
+            return
+        }
+        _state.update { it.copy(previewLoading = name) }
+        scope.launch(Dispatchers.IO) {
+            val preview = runCatching { active.readAttachment(sessionId, id) }.fold(
+                onSuccess = { bytes ->
+                    FilePreview.Bitmap(
+                        path = name,
+                        bytes = bytes,
+                        mime = imageMimeOf(bytes),
+                        totalBytes = attachment.bytes,
+                    )
+                },
+                onFailure = { error -> FilePreview.Failed(name, error.message ?: "the read failed") },
+            )
+            _state.update { it.copy(preview = preview, previewLoading = null) }
+        }
+    }
 
     private fun openPreview(ref: FileRef, base: String?) {
         val session = _state.value.conversation
@@ -2355,8 +2616,20 @@ internal fun toItem(event: SessionEvent, workspaceRoot: String? = null): Transcr
                     body = EventPayload.noticeSummary(event) ?: text,
                 )
             }
-            text != null -> TranscriptItem.User(key, text)
-            else -> null
+            else -> {
+                // A message may be only an attachment, so "no text" is not "no
+                // row": the files the reader sent are the message.
+                val attachments = EventPayload.attachmentsOf(event).map { attachment ->
+                    MessageAttachment(
+                        name = attachment.name?.takeIf { it.isNotBlank() } ?: "attachment",
+                        mediaType = attachment.mediaType,
+                        bytes = attachment.bytes,
+                        attachmentId = attachment.attachmentId.takeIf { it.isNotBlank() },
+                    )
+                }
+                if (text == null && attachments.isEmpty()) null
+                else TranscriptItem.User(key, text ?: "", attachments)
+            }
         }
         // An assistant message may carry only tool calls and no prose, which
         // is a normal step rather than a renderable reply.

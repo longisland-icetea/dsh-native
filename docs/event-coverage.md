@@ -17,7 +17,7 @@ Column meanings:
 
 | type | render | why |
 |---|---|---|
-| `user/message` | bubble when `source.kind == "user"`, otherwise a notice card (or hidden) | the harness talks about its own work; a job result is machinery, not a person |
+| `user/message` | bubble when `source.kind == "user"` — text, and a chip per file or image the message carries — otherwise a notice card (or hidden) | the harness talks about its own work; a job result is machinery, not a person. Since attachments exist, a message may be *only* a file, which is still a bubble |
 | `assistant/message` | markdown bubble, with the reply's own file references openable (figures drawn in place) | the reply itself — and, since the harness asks for a delivery as a Markdown link or image, the delivery surface too |
 | `tool/call` | tool card with arguments | the one line that makes a tool-heavy turn scannable |
 | `tool/result` | folded into its call; both wire shapes decoded | a separate row doubles every tool's height. The shape moved under this client in September 2026 — `role: "tool"` with the id on the message, where it used to be a `role: "user"` message holding a `tool-result` block — and a decoder written for the old one left every card on "running" |
@@ -46,6 +46,27 @@ messages and settle notices to the human bubble.
 | `subagent-settled` | `notice` | notice card titled "subagent", `summary` as the body, with sender |
 | `agent-instructions` | `instructions` | hidden: injected input, repeats on every change |
 | `skill-catalog` | `catalog` | hidden: capability listing, not conversation |
+
+## `user/message` content blocks
+
+A person's message is not only `text`. The composer can carry files, and the Host
+records each one as its own block on the same message — captured from a 0.2.1 Host:
+
+```
+[{"type":"text","text":"Do not run any tools. Reply with the single word OK."},
+ {"type":"file","attachment":{"attachmentId":"sha256:f079…","name":"probe-notes.md","bytes":24}}]
+[{"type":"image","attachment":{"attachmentId":"sha256:8581…","mediaType":"image/png",
+                               "width":8,"height":8,"bytes":89,"name":"probe.png"}},
+ {"type":"text","text":"Do not run any tools. Reply with OK."}]
+```
+
+A `file` block is a verbatim stored file (`attachmentId` is a sha256 of the exact
+bytes); an `image` block is a normalized one, and its id is what
+`session/attachment` reads the pixels back by — the only read an attachment has.
+Both are drawn as a chip with the name and size, and an image chip opens in the
+preview sheet. The blocks are decoded by `EventPayload.attachmentsOf` and pinned by
+`AttachmentTest`; before this, `textOf` joined text blocks only, so a message whose
+content was one attachment decoded to nothing and the row was dropped.
 
 Since a September 2026 update the plugin's name is the `kind` itself rather than a
 `plugin` field on a `plugin` message: `tool-jobs`, `model-selection`, `runtime-context`,

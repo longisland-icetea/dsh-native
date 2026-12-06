@@ -25,6 +25,17 @@ data class OutboxEntry(
     val text: String,
     /** `steer` folds into the running turn, `queue` waits for the next one. */
     val mode: String,
+    /**
+     * The files and images this message carries, in prompt order.
+     *
+     * Kept on the entry rather than in the composer because a retry has to send
+     * the *same* message: a prompt that arrived without the file it was about is
+     * worse than one that did not arrive at all. The descriptors are plain data --
+     * a receipt, a name, and (for an image) the path of this app's copy -- so the
+     * kept entry stays small enough to write to the view store, and an image's
+     * bytes are re-read from the copy only when the prompt is actually rebuilt.
+     */
+    val attachments: List<OutboxAttachment> = emptyList(),
     /** Attempts that failed in a way worth retrying. */
     val attempts: Int = 0,
     /** The last of those failures, for the row's note. */

@@ -56,6 +56,9 @@ Checked, and not gaps:
   re-send.
 - Live assistant text while a turn streams (`text-delta` chunks into the live
   bubble, dropped again when the message commits).
+- Attachments: a picked file uploads with progress and retry, a message shows what
+  it carried, an image opens the stored pixels, and a file that had not finished
+  uploading keeps the message from being sent.
 
 ## High impact
 
@@ -104,12 +107,19 @@ and waits for its argument, with the hint shown beside it.
 
 ### 5. No attachments: no images and no files
 
-The web has a full attachment path: paperclip, drag-and-drop, paste, per-file
-upload progress with retry, image limits and error copy, an attachment rail, and
-`fileUploads/upload` on the Host. The app has none of it — no way to send a
-screenshot or a file to the agent. For a phone this is the most conspicuous
-absence: a phone camera roll is the natural source of input, and
-`session/prompt` already accepts `{type:'image'|'file'}` content parts.
+**Done.** The composer has a paperclip; the picked document is copied into app
+storage and streamed to the Host over the raw route
+(`POST /api/session/uploadFileBinary`, `application/octet-stream`), with a progress
+percentage on its chip and a retry for a failure. The two representations are the
+web's: an image travels inline as a base64 `{type:"image"}` part, everything else
+by receipt (`{type:"file",receiptId}`), and an image whose type or size the Host
+would refuse is uploaded as a plain file instead. The message's bubble shows name
+and size, an image opens full screen through `session/attachment`, and a send
+retried from the outbox still carries its files. What remains web-only: drag-and-
+drop and paste (a phone has no drag target, and a pasted file is rare there), the
+`fileUploads/upload` base64 Remote fallback (the streaming route is what a phone
+wants), and the web's per-limit error copy — past the Host's 20 MB image cap this
+client uploads the image as a file rather than refusing it.
 
 ### 6. Workspace and session management
 

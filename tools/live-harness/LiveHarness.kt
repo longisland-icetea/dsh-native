@@ -289,6 +289,97 @@ fun main(args: Array<String>): Unit = runBlocking {
         java.nio.file.Files.walk(scratch).sorted(Comparator.reverseOrder()).forEach { java.nio.file.Files.deleteIfExists(it) }
     }
 
+    /**
+     * A file the reader picked, all the way through the Host and back.
+     *
+     * Three links have to hold, and each failed differently while this feature was
+     * being built: the raw upload (`POST /api/session/uploadFileBinary` with an
+     * octet-stream body, answered `{ok,value:{receiptId,file}}`), the prompt that
+     * cites the receipt, and the durable `user/message` whose content carries the
+     * block the bubble draws. A document takes the receipt path and an image the
+     * inline one, so both representations are covered; the image's pixels are then
+     * read back through `session/attachment`, which is the only read an attachment
+     * has.
+     *
+     * The staged copy is the app's own file, and `attach` takes ownership of it --
+     * so "the copy is gone once the Host has the bytes" is checked here rather
+     * than assumed.
+     */
+    suspend fun checkAttachmentUpload(sessionId: String) {
+        val scratch = java.nio.file.Files.createTempDirectory("dsh-upload")
+
+        // ── a document: uploaded, cited by receipt, logged as a file block ──
+        val document = scratch.resolve("harness-notes.md")
+        val marker = "HARNESS-ATTACHMENT"
+        val body = "# notes\n\n$marker\n" + "a line of the document\n".repeat(200)
+        java.nio.file.Files.write(document, body.toByteArray())
+        val documentSize = body.toByteArray().size.toLong()
+        holder.attach(document.toFile(), "harness-notes.md", "text/markdown", documentSize)
+        val uploaded = until("the document to upload", timeoutMs = 60_000) {
+            holder.state.value.attachments.firstOrNull { it.name == "harness-notes.md" }
+                ?.takeIf { it.state == AttachmentState.Ready }
+        }
+        report.check(
+            "a picked document uploads and keeps its receipt",
+            uploaded.receiptId?.isNotBlank() == true && uploaded.note == null,
+            "receipt=${uploaded.receiptId?.take(8)} note=${uploaded.note}",
+        )
+        // A file of this size goes to the Host as a receipt, not as inline bytes.
+        report.check("a document takes the receipt path, not the image one", !uploaded.inlineImage)
+
+        holder.send("$marker — the file is in this message. Reply with the single word ATTACHED.")
+        val delivered = until("the message carrying the document", timeoutMs = 120_000) {
+            holder.state.value.conversation?.items?.filterIsInstance<TranscriptItem.User>()
+                ?.firstOrNull { row -> row.attachments.any { it.name == "harness-notes.md" } }
+        }
+        val chip = delivered.attachments.first { it.name == "harness-notes.md" }
+        report.check("the Host logs the file on the reader's own message", delivered.text.contains(marker))
+        report.check(
+            "and the chip carries the name and size the Host stored",
+            chip.sizeText == Attachments.sizeText(documentSize) && !chip.isImage,
+            "chip=${chip.name} ${chip.sizeText}",
+        )
+        report.check("the composer let the attachment go", holder.state.value.attachments.none { it.sessionId == sessionId })
+        report.check(
+            "and the copy the app owned is deleted once the Host has the bytes",
+            !java.nio.file.Files.exists(document),
+        )
+
+        // ── an image: sent inline, logged as an image block, readable back ──
+        val figure = scratch.resolve("harness-figure.png")
+        java.nio.file.Files.write(figure, FIGURE_PNG)
+        holder.attach(figure.toFile(), "harness-figure.png", "image/png", FIGURE_PNG.size.toLong())
+        val readyFigure = until("the image to upload", timeoutMs = 60_000) {
+            holder.state.value.attachments.firstOrNull { it.name == "harness-figure.png" }
+                ?.takeIf { it.state == AttachmentState.Ready }
+        }
+        report.check("an image uploads too, and takes the inline path", readyFigure.inlineImage && readyFigure.receiptId != null)
+
+        holder.send("HARNESS-IMAGE — look at the picture. Reply with the single word SEEN.")
+        val pictured = until("the message carrying the image", timeoutMs = 120_000) {
+            holder.state.value.conversation?.items?.filterIsInstance<TranscriptItem.User>()
+                ?.firstOrNull { row -> row.attachments.any { it.name == "harness-figure.png" } }
+        }
+        val picture = pictured.attachments.first { it.name == "harness-figure.png" }
+        report.check(
+            "the image comes back as an image, with the id it can be read by",
+            picture.isImage && picture.mediaType == "image/png" && picture.attachmentId != null,
+            "mediaType=${picture.mediaType} id=${picture.attachmentId?.take(16)}",
+        )
+        val pixels = runCatching { direct.readAttachment(sessionId, picture.attachmentId!!) }
+        val head = pixels.getOrNull()?.take(4)?.toByteArray()
+        val isPng = head != null && head.contentEquals(
+            byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte()),
+        )
+        report.check(
+            "and the Host hands its pixels back",
+            isPng,
+            "${pixels.getOrNull()?.size ?: 0} bytes; ${pixels.exceptionOrNull()?.message.orEmpty()}",
+        )
+
+        java.nio.file.Files.walk(scratch).sorted(Comparator.reverseOrder()).forEach { java.nio.file.Files.deleteIfExists(it) }
+    }
+
     // `SessionGroup.fromWorkspaces` is the drawer's own rule -- origin, archive
     // and blank -- so a check through it is a check on what a reader would see,
     // not merely on what the state holds.
@@ -342,6 +433,9 @@ fun main(args: Array<String>): Unit = runBlocking {
         // the rest of the run spends.
         checkDeliverableReads(session)
         checkReplyReferences(session)
+        // The upload path, before any transcript check spends a turn: it is the
+        // newest wire this client speaks, so a broken route should say so first.
+        checkAttachmentUpload(session)
 
         val snapshot = until("the follow snapshot") {
             holder.state.value.conversation?.takeIf { it.items.isNotEmpty() || it.throughSeq > 0 }

@@ -62,6 +62,12 @@ trust.
   offers: a reply's own references (`![fig](<out/fig1.png>)` is drawn in place,
   `[report](<out/report.md#L24-L30>)` opens on a tap, and the referenced lines are
   named in the sheet) and a `present` call's cards.
+- **Attachments**: pick any file from the composer. It uploads with a progress
+  percentage, a failed upload can be retried, and the message shows what it carried
+  — name and size on the bubble, and a tap on an image opens the pixels the Host
+  stored. An image is handed to the model inline (so a vision model can see it),
+  everything else by reference (so a document's bytes never enter the prompt);
+  either way the model can read it with its own tools.
 - **Control**: send prompts, cancel a running turn, switch model and reasoning
   effort, run `/compact`, answer approvals and questions the Host asks, and create
   sessions either in a chosen workspace or in the default directory.
@@ -133,6 +139,7 @@ and how the rejected outline was caught.
 | path | what |
 |---|---|
 | `app/src/main/java/.../Protocol.kt` | wire types and decoders |
+| `app/src/main/java/.../Attachment.kt` | what a picked file becomes: upload rules, outbox shape, bubble chip |
 | `app/src/main/java/.../DshClient.kt` | OkHttp transport: unary calls, mux streams, reconnect loop |
 | `app/src/main/java/.../AppState.kt` | state holder, event → transcript reducer, actions |
 | `app/src/main/java/.../MainActivity.kt` | Compose UI |
@@ -145,7 +152,7 @@ and how the rejected outline was caught.
 
 ## Protocol notes
 
-Seven things about this harness are easy to get wrong, and each cost a bug here:
+Eight things about this harness are easy to get wrong, and each cost a bug here:
 
 - **Event shapes come from the wire, never from a guess.** `docs/event-coverage.md`
   records where each one was observed, and the decoder tests pin them with captured
@@ -181,6 +188,15 @@ Seven things about this harness are easy to get wrong, and each cost a bug here:
   `null` in it, and an `attachments` entry beside the result says which part fills
   it (`[{path:["data"],codec:"bytes",part:"bytes-0"}]`). Reading only the JSON gets
   a null; reading the body as JSON gets nothing at all.
+- **An upload is a route of its own, not a Remote method.** Handing the Host a file
+  is `POST /api/session/uploadFileBinary?sessionId=<id>&name=<name>` with
+  `application/octet-stream` as the whole body; the answer is `{ok,value:{receiptId,
+  file}}` — and a refusal is the *same* HTTP 200 with `{ok:false,error:{code,
+  message}}`, so the status cannot say whether it worked. The receipt is authority
+  for that one Session, and a prompt cites it as a `{type:"file",receiptId}` content
+  part; an image instead travels inline as `{type:"image",mediaType,data}` and comes
+  back logged as a durable image block. A Host from before the route answers 404
+  `not found`, which is a Host too old rather than a network to retry.
 - **Live state arrives as projections, not as bespoke tables.** `session/control`
   answers a baseline of projection bags and then one `projection` frame per changed
   key; there is no `queues` or `jobs` map, and no `queue` or `jobs` frame, since

@@ -33,11 +33,14 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartReader
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.Buffer
+import okio.BufferedSink
+import okio.source
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -312,6 +315,56 @@ internal object MultipartForm {
             return trimmed.substringAfter('=').trim().removeSurrounding("\"").takeIf { it.isNotEmpty() }
         }
         return null
+    }
+}
+
+/**
+ * A file body streamed to the socket in chunks, reporting how far it has got.
+ *
+ * `asRequestBody` would carry the file just as well; what this adds is the answer
+ * to the reader's question -- "is it going?" -- on a request that can take a
+ * minute. OkHttp streams a file body, so the copy is read in chunks and never
+ * held whole in memory, and the callback fires on the writer's thread: every
+ * 256 KiB rather than every chunk, because one state update per 64 KiB chunk is a
+ * recomposition storm for a number nobody can read that fast.
+ *
+ * OkHttp replays a request body only when it has not begun writing; a body that
+ * fails mid-stream is [DshClient.uploadFile]'s to retry, and it re-sends from the
+ * start -- the Host's route is a fresh upload, not a resumable one.
+ */
+internal class UploadBody(
+    private val file: java.io.File,
+    private val onProgress: (Long) -> Unit,
+) : RequestBody() {
+    override fun contentType() = "application/octet-stream".toMediaType()
+
+    override fun contentLength(): Long = file.length()
+
+    override fun writeTo(sink: BufferedSink) {
+        val total = file.length()
+        val source = file.source()
+        val buffer = Buffer()
+        var written = 0L
+        var reported = 0L
+        try {
+            while (true) {
+                val read = source.read(buffer, CHUNK_BYTES)
+                if (read == -1L) break
+                sink.write(buffer, read)
+                written += read
+                if (written - reported >= PROGRESS_STEP_BYTES || written == total) {
+                    reported = written
+                    onProgress(written)
+                }
+            }
+        } finally {
+            source.close()
+        }
+    }
+
+    private companion object {
+        const val CHUNK_BYTES = 64L * 1024
+        const val PROGRESS_STEP_BYTES = 256L * 1024
     }
 }
 
@@ -807,6 +860,105 @@ class DshClient(
         val answer = callAnswer("workspaceFiles/readBytes", byteReadArgs(sessionId, path))
         return answer.bytesAt(listOf(DATA_FIELD))
             ?: throw DshException("readBytes: the result carried no bytes for \"$DATA_FIELD\"")
+    }
+
+    /**
+     * Hand the Host one file, and keep the receipt a prompt cites.
+     *
+     * The upload is a route of its own rather than a Remote method:
+     * `POST /api/session/uploadFileBinary?sessionId=<id>&name=<name>` with
+     * `application/octet-stream` and the bytes as the whole body. That shape is
+     * the point of it -- the Host streams the body straight to its attachment
+     * store, so nothing here has to base64 a file or hold it in memory, and the
+     * reader can attach something far larger than a JSON prompt would carry.
+     *
+     * The answer is `{ok:true,value:{receiptId,file}}` at HTTP 200, or
+     * `{ok:false,error:{code,message}}` -- also at 200, which is why the status
+     * alone cannot say whether it worked. A Host from before this route existed
+     * answers 404 with `not found`, and that is reported as what it is: an upload
+     * this Host cannot take, not a network failure worth retrying.
+     *
+     * Measured against a 0.2.1 Host; the receipt is authority *for one Session*,
+     * which is why the session id is in the query rather than in the body.
+     */
+    suspend fun uploadFile(
+        sessionId: String,
+        name: String,
+        file: java.io.File,
+        onProgress: (Long) -> Unit = {},
+    ): UploadValue = withOneRetry(
+        what = DshWire.UPLOAD_PATH,
+        onRetry = { error -> log("${DshWire.UPLOAD_PATH}: ${error.message ?: error::class.simpleName}; retrying once") },
+    ) {
+        uploadOnce(sessionId, name, file, onProgress)
+    }
+
+    private suspend fun uploadOnce(
+        sessionId: String,
+        name: String,
+        file: java.io.File,
+        onProgress: (Long) -> Unit,
+    ): UploadValue {
+        val url = "${endpoint.httpBase}${DshWire.API_PREFIX}${DshWire.UPLOAD_PATH}"
+            .toHttpUrl().newBuilder()
+            .addQueryParameter("sessionId", sessionId)
+            .addQueryParameter("name", name)
+            .build()
+        val request = Request.Builder()
+            .url(url)
+            .post(UploadBody(file, onProgress))
+            .build()
+        val response = http.newCall(request).await()
+        return response.use {
+            val raw = it.body?.bytes() ?: throw DshException("upload: empty answer")
+            // 404 is the one status worth naming: an older Host has no such route,
+            // so retrying or blaming the network would be wrong.
+            if (it.code == 404) {
+                throw HostRefused("upload: this Host has no upload route (HTTP 404) — update the Host")
+            }
+            if (!it.isSuccessful) {
+                throw HostRefused("upload: HTTP ${it.code} ${raw.toString(Charsets.UTF_8).take(120)}")
+            }
+            val text = decodeBody(raw).toString(Charsets.UTF_8)
+            val parsed = runCatching { json.decodeFromString<UploadEnvelope>(text) }.getOrElse { error ->
+                throw DshException("upload: unreadable answer (${raw.size}B, text=${text.take(80)}): ${error.message}", error)
+            }
+            if (!parsed.ok) {
+                val code = parsed.error?.code ?: "gateway/internal"
+                val message = parsed.error?.message ?: "the Host refused the upload"
+                throw HostRefused("upload: $code: $message")
+            }
+            val value = parsed.value ?: throw DshException("upload: the answer carried no value")
+            if (value.receiptId.isNullOrBlank()) throw DshException("upload: the answer carried no receipt")
+            value
+        }
+    }
+
+    /**
+     * Read one image attachment back, by the id the session log names.
+     *
+     * The endpoint is `session/attachment` (the client method is
+     * `readAttachment`), and it answers the reference plus canonical base64 of the
+     * stored image. Only images are handed back this way: a file attachment is
+     * stored byte for byte under an id the log records, but no client-facing read
+     * exists for it, so a file's chip stays a chip.
+     */
+    suspend fun readAttachment(sessionId: String, attachmentId: String): ByteArray {
+        val args = buildJsonObject {
+            put(
+                "request",
+                buildJsonObject {
+                    put("sessionId", sessionId)
+                    put("attachmentId", attachmentId)
+                },
+            )
+        }
+        val value = call("session/attachment", args)
+        val parsed = runCatching {
+            json.decodeFromJsonElement(AttachmentValue.serializer(), value)
+        }.getOrNull() ?: throw DshException("session/attachment: unexpected result")
+        val data = parsed.data ?: throw DshException("session/attachment: no bytes in the result")
+        return java.util.Base64.getDecoder().decode(data)
     }
 
     /**

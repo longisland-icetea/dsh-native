@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -43,6 +45,10 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.KeyboardArrowRight
@@ -242,10 +248,16 @@ internal enum class ComposerAction { Stop, Send, Idle }
  * something typed -- or the turn is over -- it sends. Typing therefore replaces
  * stop with send, which is the point: a half-written follow-up can never be lost
  * to a stray tap on stop, and the reader never has to clear the box to interrupt.
+ *
+ * [attachments] is the number of files staged *and ready*: a photo with no words
+ * is a message of its own, so a staged file turns Stop into Send exactly as a
+ * typed character does. Files that are still uploading are not counted -- the
+ * send would be refused, and a button that offers what it cannot do is worse than
+ * one that waits a second.
  */
-internal fun composerAction(running: Boolean, input: String): ComposerAction = when {
-    running && input.isBlank() -> ComposerAction.Stop
-    input.isBlank() -> ComposerAction.Idle
+internal fun composerAction(running: Boolean, input: String, attachments: Int = 0): ComposerAction = when {
+    running && input.isBlank() && attachments == 0 -> ComposerAction.Stop
+    input.isBlank() && attachments == 0 -> ComposerAction.Idle
     else -> ComposerAction.Send
 }
 
@@ -1324,6 +1336,23 @@ private fun ConversationView(conversation: Conversation, state: AppState, holder
     // already read, and the two places a tap can land.
     val access = fileAccess(holder, state, context)
     var input by remember { mutableStateOf("") }
+    // The picker hands back a content URI, which is a promise about *now*: the
+    // document may be renamed, its provider may restart, and the permission does
+    // not outlive this process. So the app copies it into its own cache first --
+    // that copy is what the upload streams, and what a retried image is encoded
+    // from -- and only then tells the state holder there is a file.
+    val pickScope = rememberCoroutineScope()
+    val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        pickScope.launch {
+            val staged = withContext(Dispatchers.IO) { PickedFiles.stage(context, uri) }
+            staged.onSuccess { file ->
+                holder.attach(java.io.File(file.path), file.name, file.mediaType, file.bytes)
+            }.onFailure { error ->
+                holder.attachmentProblem("could not read that file: ${error.message ?: "unknown error"}")
+            }
+        }
+    }
     // Derived from the draft on every recomposition: the menu has to disappear
     // the moment the draft stops being a command line, and a remembered copy
     // would lag a keystroke behind.
@@ -1526,6 +1555,9 @@ private fun ConversationView(conversation: Conversation, state: AppState, holder
                     onOpenFile = holder::previewPath,
                     access = access,
                     usageStats = state.metrics[conversation.sessionId]?.stats,
+                    onOpenAttachment = { attachment ->
+                        holder.previewAttachment(conversation.sessionId, attachment)
+                    },
                 )
             }
             if (liveText.isNotEmpty()) {
@@ -1606,6 +1638,19 @@ private fun ConversationView(conversation: Conversation, state: AppState, holder
             },
         )
 
+        // What the reader has attached for *this* message, above the field
+        // because it is part of the message being composed rather than a menu.
+        // Bounded on the left to the open conversation: an upload started in
+        // another session must not be sent from this one.
+        val drafts = state.attachments.filter { it.sessionId == conversation.sessionId }
+        val ready = drafts.count { it.state == AttachmentState.Ready }
+        AttachmentBar(
+            drafts = drafts,
+            error = state.attachmentError,
+            onRemove = holder::removeAttachment,
+            onRetry = holder::retryAttachment,
+        )
+
         HorizontalDivider(color = Color(0xFF2A2E38))
         Row(
             Modifier.fillMaxWidth().background(PANEL).padding(8.dp),
@@ -1613,9 +1658,27 @@ private fun ConversationView(conversation: Conversation, state: AppState, holder
         ) {
             val fieldFocus = remember { FocusRequester() }
             val keyboard = LocalSoftwareKeyboardController.current
+            // Attaching makes this draft a message, so the two rules that turn a
+            // line into something else -- editing a queued row, and a slash
+            // command -- take the button away rather than silently changing what
+            // the send will do.
+            val canAttach = state.editingQueued == null && CommandMenu.commandLine(input) == null
+            IconButton(
+                onClick = { pickFile.launch(arrayOf("*/*")) },
+                enabled = canAttach,
+            ) {
+                Icon(
+                    Icons.Filled.AttachFile,
+                    contentDescription = "Attach a file",
+                    tint = if (canAttach) MUTED else MUTED.copy(alpha = 0.35f),
+                )
+            }
             TextField(
                 value = input,
-                onValueChange = { input = it },
+                onValueChange = {
+                    input = it
+                    holder.clearAttachmentProblem()
+                },
                 modifier = Modifier
                     .weight(1f)
                     .focusRequester(fieldFocus)
@@ -1630,7 +1693,9 @@ private fun ConversationView(conversation: Conversation, state: AppState, holder
                             keyboard?.show()
                         })
                     },
-                placeholder = { Text("Message", fontSize = 13.sp, color = MUTED) },
+                placeholder = {
+                    Text(if (ready > 0) "Add a message (optional)" else "Message", fontSize = 13.sp, color = MUTED)
+                },
                 maxLines = 5,
                 colors = TextFieldDefaults.colors(
                     focusedContainerColor = Color.Transparent,
@@ -1639,14 +1704,28 @@ private fun ConversationView(conversation: Conversation, state: AppState, holder
                     unfocusedIndicatorColor = Color.Transparent,
                 ),
             )
-            when (composerAction(conversation.running, input)) {
+            when (composerAction(conversation.running, input, ready)) {
                 ComposerAction.Stop -> IconButton(onClick = holder::cancel) {
                     Icon(Icons.Filled.Stop, contentDescription = "Cancel turn", tint = WARN)
                 }
                 ComposerAction.Send, ComposerAction.Idle -> {
                     val editing = state.editingQueued
                     var showQueueMenu by remember { mutableStateOf(false) }
+                    val canSend = input.isNotBlank() || ready > 0
                     fun submit(mode: String) {
+                        // A slash line and a staged file have no common route:
+                        // `commands/execute` carries attachments only for a
+                        // command that declares them, which this client does not
+                        // send, and quietly demoting the line to a message would
+                        // do something the reader did not ask for. So neither
+                        // happens, and the draft stays in the box.
+                        if (drafts.isNotEmpty() && CommandMenu.commandLine(input) != null) {
+                            holder.attachmentProblem(
+                                "a slash command cannot carry a file — remove it, or drop the leading \"/\" " +
+                                    "to send this as a message",
+                            )
+                            return
+                        }
                         val text = input
                         input = ""
                         // Editing a queued row keeps the message in the queue: a
@@ -1670,7 +1749,7 @@ private fun ConversationView(conversation: Conversation, state: AppState, holder
                     Box {
                         IconButton(
                             onClick = { submit("steer") },
-                            enabled = input.isNotBlank(),
+                            enabled = canSend,
                             // Long press offers the other delivery mode, but only
                             // while a turn is running: with nothing running, queue
                             // and steer are the same thing.
@@ -1688,7 +1767,7 @@ private fun ConversationView(conversation: Conversation, state: AppState, holder
                             Icon(
                                 Icons.Filled.Send,
                                 contentDescription = if (editing != null) "Save queued message" else "Send",
-                                tint = if (input.isNotBlank()) ACCENT else MUTED,
+                                tint = if (canSend) ACCENT else MUTED,
                             )
                         }
                         DropdownMenu(expanded = showQueueMenu, onDismissRequest = { showQueueMenu = false }) {
@@ -2280,9 +2359,11 @@ private fun TranscriptRow(
     access: FileAccess = FileAccess(),
     /** The open session's totals, for the dialog a usage row opens. */
     usageStats: SessionStats? = null,
+    /** Opens one image the reader attached, in the preview sheet. */
+    onOpenAttachment: (MessageAttachment) -> Unit = {},
 ) {
     when (item) {
-        is TranscriptItem.User -> UserBubble(item.text)
+        is TranscriptItem.User -> UserBubble(item, onOpenAttachment)
         is TranscriptItem.Pending -> PendingBubble(item)
         is TranscriptItem.Assistant -> AssistantBubble(item.text, streaming = item.streaming, access = access)
         is TranscriptItem.ToolCall -> ToolCard(item)
@@ -2623,16 +2704,161 @@ private fun RowScope.TableCell(
     }
 }
 
+/**
+ * What the reader has attached for the message being composed.
+ *
+ * One row per file rather than a wrapping row of tags: a phone uploads a
+ * document with a long name, and the three things worth reading -- the name, how
+ * big it is, and whether it is going -- need room. A failed row says why and
+ * offers the one action that fixes it; a finished one says nothing, because the
+ * absence of a note is the good news.
+ */
 @Composable
-private fun UserBubble(text: String) {
+private fun AttachmentBar(
+    drafts: List<DraftAttachment>,
+    error: String?,
+    onRemove: (String) -> Unit,
+    onRetry: (String) -> Unit,
+) {
+    if (drafts.isEmpty() && error == null) return
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(PANEL)
+            .padding(start = 12.dp, end = 6.dp, top = 4.dp),
+    ) {
+        drafts.forEach { draft ->
+            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = if (draft.inlineImage) Icons.Filled.Image else Icons.Filled.InsertDriveFile,
+                    contentDescription = null,
+                    tint = MUTED,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = draft.name,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = draft.note ?: Attachments.sizeText(draft.bytes),
+                    color = if (draft.state == AttachmentState.Failed) WARN else MUTED,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                )
+                if (draft.state == AttachmentState.Failed) {
+                    TextButton(
+                        onClick = { onRetry(draft.id) },
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    ) {
+                        Text("Retry", fontSize = 10.sp, color = ACCENT)
+                    }
+                }
+                Box(
+                    Modifier
+                        .size(30.dp)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { onRemove(draft.id) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = "Remove ${draft.name}",
+                        tint = MUTED,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+        }
+        error?.let {
+            Text(
+                text = it,
+                color = WARN,
+                fontSize = 10.sp,
+                modifier = Modifier.padding(bottom = 5.dp, end = 6.dp),
+            )
+        }
+    }
+}
+
+/**
+ * The files one message carries, as its bubble shows them.
+ *
+ * Name and size, not a thumbnail: this is the record of what was sent, and the
+ * one question it has to answer is "did the right document go?" -- which the name
+ * answers and a 40dp image does not.
+ */
+@Composable
+private fun AttachmentChips(items: List<MessageAttachment>, onOpen: (MessageAttachment) -> Unit = {}) {
+    if (items.isEmpty()) return
+    Column(Modifier.fillMaxWidth()) {
+        items.forEach { attachment ->
+            // An image can be opened; a file cannot. The Host hands an image back
+            // by the id its durable block carries, and has no read for a verbatim
+            // file -- so only the row with something behind it is tappable, rather
+            // than every row looking tappable and half of them doing nothing.
+            val readable = attachment.isImage && attachment.attachmentId != null
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (readable) {
+                            Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) { onOpen(attachment) }
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = if (attachment.isImage) Icons.Filled.Image else Icons.Filled.InsertDriveFile,
+                    contentDescription = null,
+                    tint = MUTED,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = attachment.name,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                attachment.sizeText?.let {
+                    Spacer(Modifier.width(8.dp))
+                    Text(it, color = MUTED, fontSize = 10.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UserBubble(item: TranscriptItem.User, onOpenAttachment: (MessageAttachment) -> Unit = {}) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Surface(
             color = BUBBLE_USER,
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth(0.88f),
         ) {
-            SelectionContainer {
-                Text(text, fontSize = 14.sp, modifier = Modifier.padding(12.dp))
+            Column(Modifier.padding(12.dp)) {
+                AttachmentChips(item.attachments, onOpenAttachment)
+                if (item.text.isNotBlank()) {
+                    if (item.attachments.isNotEmpty()) Spacer(Modifier.height(6.dp))
+                    SelectionContainer {
+                        Text(item.text, fontSize = 14.sp)
+                    }
+                }
             }
         }
     }
@@ -2656,8 +2882,14 @@ private fun PendingBubble(item: TranscriptItem.Pending) {
             horizontalAlignment = Alignment.End,
         ) {
             Surface(color = BUBBLE_USER.copy(alpha = 0.55f), shape = RoundedCornerShape(12.dp)) {
-                SelectionContainer {
-                    Text(item.text, fontSize = 14.sp, modifier = Modifier.padding(12.dp))
+                Column(Modifier.padding(12.dp)) {
+                    AttachmentChips(item.attachments)
+                    if (item.text.isNotBlank()) {
+                        if (item.attachments.isNotEmpty()) Spacer(Modifier.height(6.dp))
+                        SelectionContainer {
+                            Text(item.text, fontSize = 14.sp)
+                        }
+                    }
                 }
             }
             Text(

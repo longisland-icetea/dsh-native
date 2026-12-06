@@ -1273,3 +1273,113 @@ the turn is over, asserts that no card is still claiming to run. The first is th
 decoder bug and the second is the pairing bug; the census is what says how they
 looked before the fix -- 0 of 23,428 cards had resolved.
 
+## Hand the Host a picked file, and show it back on the message
+
+The app could only send words. A phone is the device most likely to hold the
+document, the screenshot or the photo the reader wants the agent to work on, and
+there was no way to get those bytes across — the transcript could show a reply's
+deliverables but not accept an input file.
+
+The harness has a route for it, and it is not an RPC. Handing over a file is
+`POST /api/session/uploadFileBinary?sessionId=<id>&name=<name>` with the bytes as
+the whole `application/octet-stream` body, answered `{ok:true,value:{receiptId,
+file:{attachmentId,name,bytes}}}` — at HTTP **200**, which is also the status a
+refusal comes back with (`{ok:false,error:{code,message}}`). So the status cannot
+say whether the upload worked and the body always has to be read. Only a Host with
+no such route says something different: 404 `not found`, from a release older than
+this one, and that is reported as a Host to update rather than a network to retry.
+Streaming is the point of the shape: the Host writes the body to its attachment
+store and nothing here has to base64 a 4 MB document into a prompt.
+
+Two representations, split the way the web client splits them. An image is a
+`{type:"image",mediaType,data}` part — base64 inside the prompt — because the Host
+verifies and normalizes it into a durable image that a vision model can actually be
+*shown*; a file is a `{type:"file",receiptId}` part, because no provider ever
+receives file bytes natively. That asymmetry comes from the harness, not from this
+client: request assembly projects a file to handle text naming a read-only path, so
+the model reads it with its own tools, while an image can travel inline. A file
+type the Host would refuse as an image — a HEIC off a phone camera, anything past
+its 20 MB cap — is uploaded as a plain file instead, so the choice is made once,
+when the file is picked, rather than discovered as a refused prompt.
+
+The picker's URI is not a source, it is a promise about *now*: the document may be
+renamed, its provider may restart, and the read permission does not outlive this
+process. So the picked document is copied into the app's cache first, and the copy
+is what the upload streams — and what a retried image is encoded from. The draft,
+the outbox entry it becomes, and the copy form one ownership chain: the copy is
+deleted when the entry leaves the outbox, which is the moment the Host has the
+bytes (or refused them and nothing will ever read them).
+
+What the message becomes is a `user/message` whose `content` carries the blocks.
+Captured from a 0.2.1 Host:
+
+```
+{"type":"user/message","data":{"content":[
+  {"type":"text","text":"Do not run any tools…"},
+  {"type":"file","attachment":{"attachmentId":"sha256:f079…","name":"probe-notes.md","bytes":24}}],
+  "source":{"kind":"user","rpcId":"…"}}}
+```
+
+Before this the block was skipped: `textOf` joins text blocks only, so a message
+that was *only* an attachment decoded to no text at all and `toItem` dropped the
+row — the reader's file vanished from the transcript while the agent could see it
+perfectly well. `TranscriptItem.User` now carries the attachments, and a bubble
+draws name and size; an image's id is what `session/attachment` (the client method
+is `readAttachment`) reads the stored pixels back by, so tapping one opens it in the
+same sheet a figure opens in. A file has no read at all — that is the honest
+limitation, and it is why a file's chip is not tappable.
+
+Three more decisions, each of which was a bug waiting:
+
+- **A message that is only a file is a message.** The composer button used to be
+  disabled on an empty box, and `send` returned early on blank text; both now count
+  a staged file. A half-uploaded file blocks the send instead of being silently
+  dropped from it — a message that arrives without the file it was about is worse
+  than one that does not arrive, because nothing on screen says it is missing.
+- **The outbox had to carry the attachments.** A retry that rebuilt the prompt from
+  `text` alone would deliver the words without the file. The entry holds
+  descriptors — receipt, name, size, media type, and for an image the path of the
+  app's copy — never the bytes, so the persisted blob stays small; the content is
+  rebuilt on every attempt, and an image whose copy has gone falls back to its
+  receipt rather than disappearing from a message the reader believes carries it.
+- **A slash command cannot carry a file.** `commands/execute` takes
+  `submittedAttachments`, and a command only *may* take them when its descriptor
+  declares `input.attachments`; this client still sends an empty array. So the
+  attach button steps aside while the draft is a command line, and a send that has
+  both refuses with an explanation and leaves the draft where it was — neither
+  silently demoting the command to a message nor dropping the file.
+
+Refusals this client decides on — past its own 100 MB courtesy cap, an empty file,
+a picker that could not be read — are a line under the composer, not a chip: there
+is nothing to retry, and a chip whose Retry can only fail again is a lie with a
+button on it. The Host streams an upload to disk with no cap of its own, so the cap
+exists because a phone that spends a hundred megabytes of Wi-Fi on a mis-tap is not
+being polite, not because the Host needs it.
+
+`PickedFiles.drop` deletes the copy and nothing else. The first version also
+deleted the file's parent directory, on the theory that a copy lives in a directory
+of its own; the live harness hands `attach` a file it created, and the check that
+watches the copy disappear instead watched the harness's own scratch directory go —
+so the fix is not a guard on one caller but removing the directory deletion
+altogether, and staging flat files (`uploads/<uuid>-<name>`) so nothing needs it.
+
+### What is tested where
+
+`AttachmentTest` pins the rules and the wire: which types travel as images, the
+name sanitizer (including the surrogate-pair cut that would produce a string no
+encoder accepts), size text, the parts a prompt is made of — each carrying only the
+fields its tag declares, which the gateway's descriptor check turns into a refusal
+otherwise — the outbox round trip, and the two captured `user/message` payloads
+(a document, an image) decoded into bubbles. The drop rule has its own case,
+because it was found by a caller rather than by reasoning.
+
+The live harness gained `checkAttachmentUpload`, which is the only place all three
+links meet a real Host: a document uploads and keeps a receipt, the prompt citing it
+comes back logged with the file block, the chip carries the size the Host stored,
+the composer lets the attachment go, and the app's copy is gone — then an image
+travels inline, comes back as an image with a readable id, and its pixels come back
+through `session/attachment`. The first run failed on the copy rule rather than on
+the wire: the document's upload succeeded, its copy was deleted, and the harness
+then could not write its next file because the deleted copy's parent directory had
+gone with it. That is the `PickedFiles.drop` bug above, found before the image path
+could run at all — and the reason the drop rule has a test of its own.
